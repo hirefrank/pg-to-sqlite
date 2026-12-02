@@ -3,13 +3,24 @@ set -euo pipefail
 
 usage() {
     cat >&2 <<EOF
-Usage: $0 <sqlite_database_file> [postgres_connection_string] [--reset] [--d1 [name]]
+Usage:
+  $0 <sqlite_database_file> [postgres_connection_string] [--reset]
+  $0 --d1 [--d1-name <name> | --d1=<name>] <postgres_connection_string> [--project-dir <dir>] [--reset]
 
-  --reset        Remove existing dump and database files before running
-  --d1 [name]    Run the Cloudflare D1 flow. Optionally supply the D1 database
-                 name or provide it via the D1_DATABASE_NAME environment variable.
+  --reset              Remove existing dump and database files before running
+  --d1                 Run the Cloudflare D1 flow
+  --d1-name <name>     D1 database name (or pass --d1=<name>, or set D1_DATABASE_NAME)
+  --project-dir <dir>  Project root directory for D1 mode (default: ..)
 EOF
     exit 1
+}
+
+confirm_action() {
+    local prompt="$1"
+    local reply
+    read -r -p "$prompt [y/N]: " reply
+    reply=$(echo "${reply:-n}" | tr '[:upper:]' '[:lower:]')
+    [[ "$reply" =~ ^(y|yes)$ ]]
 }
 
 if [ "$#" -lt 1 ]; then
@@ -24,17 +35,16 @@ echo "Starting migration process..." > "$LOG_FILE" # Create or overwrite log fil
 # Define an array of tables to exclude for the SQLite flow
 EXCLUDE_TABLES=("__drizzle_migrations" "ar_internal_metadata" "schema_migrations" "pg_catalog")
 
-# Required argument
-SQLITE_DATABASE_FILE="$1"
-shift
-
 # Option defaults
+SQLITE_DATABASE_FILE=""
 POSTGRES_CONN_STRING=""
 RESET_FLAG=false
 D1_MODE=false
 D1_DATABASE_NAME="${D1_DATABASE_NAME:-}"
+PROJECT_DIR=".."
+POSITIONAL_ARGS=()
 
-# Parse remaining arguments
+# Parse flags and positional arguments
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --reset)
@@ -43,35 +53,88 @@ while [ "$#" -gt 0 ]; do
             ;;
         --d1)
             D1_MODE=true
-            if [ -n "${2:-}" ] && [[ ${2} != --* ]]; then
-                D1_DATABASE_NAME="$2"
-                shift 2
-            else
-                shift
-            fi
+            shift
             ;;
-        *)
-            if [ -z "$POSTGRES_CONN_STRING" ]; then
-                POSTGRES_CONN_STRING="$1"
-                shift
-            else
+        --d1=*)
+            D1_MODE=true
+            D1_DATABASE_NAME="${1#--d1=}"
+            shift
+            ;;
+        --d1-name)
+            if [ -z "${2:-}" ] || [[ "$2" == --* ]]; then
+                echo "Error: --d1-name requires a database name." >&2
                 usage
             fi
+            D1_MODE=true
+            D1_DATABASE_NAME="$2"
+            shift 2
+            ;;
+        --d1-name=*)
+            D1_MODE=true
+            D1_DATABASE_NAME="${1#--d1-name=}"
+            shift
+            ;;
+        --project-dir)
+            if [ -z "${2:-}" ] || [[ "$2" == --* ]]; then
+                echo "Error: --project-dir requires a directory path." >&2
+                usage
+            fi
+            PROJECT_DIR="$2"
+            shift 2
+            ;;
+        --project-dir=*)
+            PROJECT_DIR="${1#--project-dir=}"
+            shift
+            ;;
+        -h|--help)
+            usage
+            ;;
+        --*)
+            echo "Error: Unknown option '$1'." >&2
+            usage
+            ;;
+        *)
+            POSITIONAL_ARGS+=("$1")
+            shift
             ;;
     esac
 done
 
-POSTGRES_DUMP_FILE="$(basename "$SQLITE_DATABASE_FILE" .sqlite).dump"
+if $D1_MODE; then
+    if [ "${#POSITIONAL_ARGS[@]}" -gt 1 ]; then
+        usage
+    fi
+    POSTGRES_CONN_STRING="${POSITIONAL_ARGS[0]:-}"
+    if [ -z "$POSTGRES_CONN_STRING" ]; then
+        echo "Error: PostgreSQL connection string is required in D1 mode." >&2
+        exit 1
+    fi
+    if [ -z "$D1_DATABASE_NAME" ]; then
+        echo "Error: D1 database name not provided. Use --d1=<name>, --d1-name <name>, or set D1_DATABASE_NAME." >&2
+        exit 1
+    fi
+    if [ ! -d "$PROJECT_DIR" ] || [ ! -f "$PROJECT_DIR/package.json" ] || { [ ! -f "$PROJECT_DIR/wrangler.toml" ] && [ ! -f "$PROJECT_DIR/wrangler.json" ] && [ ! -f "$PROJECT_DIR/wrangler.jsonc" ]; }; then
+        echo "Error: '$PROJECT_DIR' does not appear to be a valid project directory (expected package.json and wrangler.toml/wrangler.json/wrangler.jsonc). Use --project-dir <dir> to specify the project root." >&2
+        exit 1
+    fi
+else
+    if [ "${#POSITIONAL_ARGS[@]}" -lt 1 ] || [ "${#POSITIONAL_ARGS[@]}" -gt 2 ]; then
+        usage
+    fi
+    SQLITE_DATABASE_FILE="${POSITIONAL_ARGS[0]}"
+    POSTGRES_CONN_STRING="${POSITIONAL_ARGS[1]:-}"
+    POSTGRES_DUMP_FILE="$(basename "$SQLITE_DATABASE_FILE" .sqlite).dump"
 
-if $RESET_FLAG; then
-    echo "Resetting environment (removing existing files)..." >> "$LOG_FILE"
-    rm -f "$POSTGRES_DUMP_FILE" "$SQLITE_DATABASE_FILE" >> "$LOG_FILE" 2>&1
+    if $RESET_FLAG; then
+        echo "Resetting environment (removing existing files)..." >> "$LOG_FILE"
+        rm -f "$POSTGRES_DUMP_FILE" "$SQLITE_DATABASE_FILE" >> "$LOG_FILE" 2>&1
+    fi
 fi
 
 # Determine required commands
 CMDS=(pg_dump sed sqlite3)
 if $D1_MODE; then
-    CMDS+=(npx pnpm)
+    CMDS+=(npx pnpm node)
 fi
 for cmd in "${CMDS[@]}"; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -86,8 +149,8 @@ if $D1_MODE; then
     TEMP_SQL_FILE="converted_to_sqlite.sql"
     rm -f "$POSTGRES_DUMP_FILE" "$TEMP_SQL_FILE"
     touch "$TEMP_SQL_FILE"
-    rm -rf ../.wrangler
-    echo "Deleted directory .wrangler to ensure a clean start."
+    rm -rf "$PROJECT_DIR/.wrangler"
+    echo "Deleted directory $PROJECT_DIR/.wrangler to ensure a clean start."
 
     EXCLUDE_TABLES_OPTIONS=""
     for TABLE in public._prisma_migrations; do
@@ -112,19 +175,25 @@ if $D1_MODE; then
         -e "s/'([0-9]{4}-[0-9]{2}-[0-9]{2}) ([0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]+)\\+[0-9]{2}'/'\1T\2Z'/g" \
         "$POSTGRES_DUMP_FILE" > "$TEMP_SQL_FILE"
 
-    sed -i '1i\
-PRAGMA foreign_keys = OFF;\
-PRAGMA defer_foreign_keys = on;\
-' "$TEMP_SQL_FILE"
-    echo "PRAGMA defer_foreign_keys = off;" >> "$TEMP_SQL_FILE"
+    {
+        echo "PRAGMA foreign_keys = OFF;"
+        echo "PRAGMA defer_foreign_keys = on;"
+        cat "$TEMP_SQL_FILE"
+        echo "PRAGMA defer_foreign_keys = off;"
+    } > "$TEMP_SQL_FILE.converted"
+    mv "$TEMP_SQL_FILE.converted" "$TEMP_SQL_FILE"
     echo "Conversion to SQLite3 compatible SQL completed."
 
-    if [ -z "$D1_DATABASE_NAME" ]; then
-        echo "Error: D1 database name not provided." >&2
+    if ! D1_LIST_JSON=$(npx wrangler d1 list --json); then
+        echo "Error: Failed to list D1 databases with wrangler." >&2
         exit 1
     fi
-
-    DB_EXISTS=$(npx wrangler d1 list | grep -c "$D1_DATABASE_NAME" || true)
+    DB_EXISTS=$(D1_LIST_JSON="$D1_LIST_JSON" D1_DATABASE_NAME="$D1_DATABASE_NAME" node -e '
+        const list = JSON.parse(process.env.D1_LIST_JSON || "[]");
+        const target = process.env.D1_DATABASE_NAME;
+        const found = Array.isArray(list) && list.some((db) => db && db.name === target);
+        process.stdout.write(found ? "1" : "0");
+    ')
     if [[ "$DB_EXISTS" -eq 0 ]]; then
         echo "D1 database '$D1_DATABASE_NAME' does not exist. Creating it now..."
         npx wrangler d1 create "$D1_DATABASE_NAME"
@@ -134,35 +203,49 @@ PRAGMA defer_foreign_keys = on;\
     else
         echo "D1 database '$D1_DATABASE_NAME' already exists."
         echo "Checking if D1 database '$D1_DATABASE_NAME' has any tables..."
-        TABLE_NAMES=$(npx wrangler d1 execute "$D1_DATABASE_NAME" --remote --command='PRAGMA table_list' \
-            | grep -o '"name": *"[^"\n]*"' | grep -o '"[^"\n]*"$' | tr -d '"' \
-            | grep -Ev '(_cf_KV|sqlite_schema|sqlite_sequence|d1_migrations|sqlite_temp_schema)')
-        TABLE_COUNT=$(echo "$TABLE_NAMES" | grep -c .)
+        if ! TABLE_LIST_JSON=$(npx wrangler d1 execute "$D1_DATABASE_NAME" --remote --command='PRAGMA table_list' --json); then
+            echo "Error: Failed to inspect tables in D1 database '$D1_DATABASE_NAME'." >&2
+            exit 1
+        fi
+        TABLE_COUNT=$(TABLE_LIST_JSON="$TABLE_LIST_JSON" node -e '
+            const data = JSON.parse(process.env.TABLE_LIST_JSON || "[]");
+            const ignored = new Set(["_cf_KV", "sqlite_schema", "sqlite_sequence", "d1_migrations", "sqlite_temp_schema"]);
+            const first = Array.isArray(data) ? data[0] : data;
+            const results = first && Array.isArray(first.results) ? first.results : [];
+            const userTables = results.filter((row) => row && typeof row.name === "string" && !ignored.has(row.name));
+            process.stdout.write(String(userTables.length));
+        ')
         if [[ "$TABLE_COUNT" -gt 0 ]]; then
             echo -e "\033[1;33mWARNING: D1 database '$D1_DATABASE_NAME' already contains tables ($TABLE_COUNT found).\033[0m"
-            read -p $'\033[1;33mWill need to delete and recreate your DB. Ok to proceed? > (Y/n): \033[0m' USER_CHOICE
-            USER_CHOICE=${USER_CHOICE:-y}
-            USER_CHOICE=$(echo "$USER_CHOICE" | tr '[:upper:]' '[:lower:]')
-            if [[ "$USER_CHOICE" == "n" ]]; then
+            if ! confirm_action $'\033[1;33mWill need to delete and recreate your DB. Ok to proceed?\033[0m'; then
                 echo "Aborting migration as requested by user."
                 exit 0
-            else
-                echo "Resetting D1 database: $D1_DATABASE_NAME"
-                npx wrangler d1 delete "$D1_DATABASE_NAME" -y
-                npx wrangler d1 create "$D1_DATABASE_NAME"
-                echo -e "\033[1;31m\033[1m\033[48;5;15m\n===========================================================================\nBefore continuing, update wrangler config file with the new database ID.\n===========================================================================\n\033[0m"
-                read -p "Update your wrangler config file with the new database ID, then press [Enter] to continue..."
             fi
+            echo "Resetting D1 database: $D1_DATABASE_NAME"
+            npx wrangler d1 delete "$D1_DATABASE_NAME" -y
+            npx wrangler d1 create "$D1_DATABASE_NAME"
+            echo -e "\033[1;31m\033[1m\033[48;5;15m\n===========================================================================\nBefore continuing, update wrangler config file with the new database ID.\n===========================================================================\n\033[0m"
+            read -p "Update your wrangler config file with the new database ID, then press [Enter] to continue..."
         fi
     fi
 
     echo "Creating and then running an init Prisma migration to create tables in D1 database..."
-    mkdir -p ../migrations
-    find ../migrations -mindepth 1 -delete
-    echo y | pnpm --dir .. run migrate:dev
-    pnpm --dir .. run migrate:new init --no-apply
-    echo y | pnpm --dir .. run migrate:dev
-    echo y | pnpm --dir .. run migrate:prd
+    mkdir -p "$PROJECT_DIR/migrations"
+    if [ -n "$(ls -A "$PROJECT_DIR/migrations")" ]; then
+        if ! confirm_action "About to delete all existing files in '$PROJECT_DIR/migrations'. Continue?"; then
+            echo "Aborting migration as requested by user."
+            exit 0
+        fi
+        find "$PROJECT_DIR/migrations" -mindepth 1 -delete
+    fi
+    echo y | pnpm --dir "$PROJECT_DIR" run migrate:dev
+    pnpm --dir "$PROJECT_DIR" run migrate:new init --no-apply
+    echo y | pnpm --dir "$PROJECT_DIR" run migrate:dev
+    if ! confirm_action "About to run 'pnpm --dir \"$PROJECT_DIR\" run migrate:prd' against production D1. Continue?"; then
+        echo "Aborting migration as requested by user."
+        exit 0
+    fi
+    echo y | pnpm --dir "$PROJECT_DIR" run migrate:prd
 
     echo "Importing SQL statements into D1 database..."
     npx wrangler d1 execute "$D1_DATABASE_NAME" --remote --file "$TEMP_SQL_FILE" -y
