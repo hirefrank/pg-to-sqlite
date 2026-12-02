@@ -65,8 +65,8 @@ If your planning to do a cloud exit from Heroku and require to test your app wit
 ## Migrating from PostgreSQL to Cloudflare D1 (Redwood)
 
 For Redwood applications moving from PostgreSQL to the [Redwood SDK](https://github.com/redwoodjs/sdk) backed by Cloudflare D1,
-run `migrate.sh` with the `--d1` flag. Supply the database name via `--d1 <name>`
-or set the `D1_DATABASE_NAME` environment variable. The script dumps your PostgreSQL
+run `migrate.sh` with the `--d1` flag. Supply the database name via `--d1=<name>`, `--d1-name <name>`,
+or the `D1_DATABASE_NAME` environment variable. The script dumps your PostgreSQL
 data, converts it to a D1-compatible format, runs Prisma migrations and then
 imports the data with `wrangler`.
 

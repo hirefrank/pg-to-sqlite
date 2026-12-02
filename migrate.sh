@@ -134,7 +134,7 @@ fi
 # Determine required commands
 CMDS=(pg_dump sed sqlite3)
 if $D1_MODE; then
-    CMDS+=(npx pnpm node)
+    CMDS+=(pnpm node)
 fi
 for cmd in "${CMDS[@]}"; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -146,11 +146,13 @@ done
 if $D1_MODE; then
     # --- Cloudflare D1 flow ---
     POSTGRES_DUMP_FILE="pgdb.dump.sql"
-    TEMP_SQL_FILE="converted_to_sqlite.sql"
+    TEMP_SQL_FILE="$(pwd)/converted_to_sqlite.sql"
     rm -f "$POSTGRES_DUMP_FILE" "$TEMP_SQL_FILE"
     touch "$TEMP_SQL_FILE"
-    rm -rf "$PROJECT_DIR/.wrangler"
-    echo "Deleted directory $PROJECT_DIR/.wrangler to ensure a clean start."
+    if $RESET_FLAG && [ -d "$PROJECT_DIR/.wrangler" ]; then
+        rm -rf "$PROJECT_DIR/.wrangler"
+        echo "Deleted directory $PROJECT_DIR/.wrangler to ensure a clean start."
+    fi
 
     EXCLUDE_TABLES_OPTIONS=""
     for TABLE in public._prisma_migrations; do
@@ -158,7 +160,7 @@ if $D1_MODE; then
     done
 
     echo "Creating PostgreSQL dump file '$POSTGRES_DUMP_FILE'..."
-    pg_dump -n public --data-only --attribute-inserts $EXCLUDE_TABLES_OPTIONS \
+    PGTZ=UTC pg_dump -n public --data-only --attribute-inserts $EXCLUDE_TABLES_OPTIONS \
         "$POSTGRES_CONN_STRING" > "$POSTGRES_DUMP_FILE"
 
     echo "Converting PostgreSQL dump file to SQLite3 compatible SQL..."
@@ -172,7 +174,7 @@ if $D1_MODE; then
         -e "s/'false'/0/g" \
         -e 's/public\.//' \
         -e '/^[[:space:]]*SELECT/d' \
-        -e "s/'([0-9]{4}-[0-9]{2}-[0-9]{2}) ([0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]+)\\+[0-9]{2}'/'\1T\2Z'/g" \
+        -e "s/'([0-9]{4}-[0-9]{2}-[0-9]{2}) ([0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?)\\+00(:00)?'/'\1T\2Z'/g" \
         "$POSTGRES_DUMP_FILE" > "$TEMP_SQL_FILE"
 
     {
@@ -184,7 +186,7 @@ if $D1_MODE; then
     mv "$TEMP_SQL_FILE.converted" "$TEMP_SQL_FILE"
     echo "Conversion to SQLite3 compatible SQL completed."
 
-    if ! D1_LIST_JSON=$(npx wrangler d1 list --json); then
+    if ! D1_LIST_JSON=$(pnpm --dir "$PROJECT_DIR" exec wrangler d1 list --json); then
         echo "Error: Failed to list D1 databases with wrangler." >&2
         exit 1
     fi
@@ -196,14 +198,14 @@ if $D1_MODE; then
     ')
     if [[ "$DB_EXISTS" -eq 0 ]]; then
         echo "D1 database '$D1_DATABASE_NAME' does not exist. Creating it now..."
-        npx wrangler d1 create "$D1_DATABASE_NAME"
+        pnpm --dir "$PROJECT_DIR" exec wrangler d1 create "$D1_DATABASE_NAME"
         echo "D1 database '$D1_DATABASE_NAME' created successfully."
         echo -e "\033[1;31m\033[1m\033[48;5;15m\n======================================================================\n  Before continuing, update wrangler config file with the DB binding.\n======================================================================\n\033[0m"
         read -p "Update your wrangler config file with the DB binding, then press [Enter] to continue..."
     else
         echo "D1 database '$D1_DATABASE_NAME' already exists."
         echo "Checking if D1 database '$D1_DATABASE_NAME' has any tables..."
-        if ! TABLE_LIST_JSON=$(npx wrangler d1 execute "$D1_DATABASE_NAME" --remote --command='PRAGMA table_list' --json); then
+        if ! TABLE_LIST_JSON=$(pnpm --dir "$PROJECT_DIR" exec wrangler d1 execute "$D1_DATABASE_NAME" --remote --command='PRAGMA table_list' --json); then
             echo "Error: Failed to inspect tables in D1 database '$D1_DATABASE_NAME'." >&2
             exit 1
         fi
@@ -222,8 +224,8 @@ if $D1_MODE; then
                 exit 0
             fi
             echo "Resetting D1 database: $D1_DATABASE_NAME"
-            npx wrangler d1 delete "$D1_DATABASE_NAME" -y
-            npx wrangler d1 create "$D1_DATABASE_NAME"
+            pnpm --dir "$PROJECT_DIR" exec wrangler d1 delete "$D1_DATABASE_NAME" -y
+            pnpm --dir "$PROJECT_DIR" exec wrangler d1 create "$D1_DATABASE_NAME"
             echo -e "\033[1;31m\033[1m\033[48;5;15m\n===========================================================================\nBefore continuing, update wrangler config file with the new database ID.\n===========================================================================\n\033[0m"
             read -p "Update your wrangler config file with the new database ID, then press [Enter] to continue..."
         fi
@@ -248,8 +250,8 @@ if $D1_MODE; then
     echo y | pnpm --dir "$PROJECT_DIR" run migrate:prd
 
     echo "Importing SQL statements into D1 database..."
-    npx wrangler d1 execute "$D1_DATABASE_NAME" --remote --file "$TEMP_SQL_FILE" -y
-    npx wrangler d1 execute "$D1_DATABASE_NAME" --local --file "$TEMP_SQL_FILE" -y
+    pnpm --dir "$PROJECT_DIR" exec wrangler d1 execute "$D1_DATABASE_NAME" --remote --file "$TEMP_SQL_FILE" -y
+    pnpm --dir "$PROJECT_DIR" exec wrangler d1 execute "$D1_DATABASE_NAME" --local --file "$TEMP_SQL_FILE" -y
 else
     # --- SQLite flow ---
     EXCLUDE_TABLES_OPTIONS=""
