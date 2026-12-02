@@ -117,6 +117,24 @@ if $D1_MODE; then
         echo "Error: '$PROJECT_DIR' does not appear to be a valid project directory (expected package.json and wrangler.toml/wrangler.json/wrangler.jsonc). Use --project-dir <dir> to specify the project root." >&2
         exit 1
     fi
+    if ! MISSING_SCRIPTS=$(PROJECT_DIR="$PROJECT_DIR" node -e '
+        let pkg;
+        try {
+            pkg = require(process.env.PROJECT_DIR + "/package.json");
+        } catch (err) {
+            process.exit(1);
+        }
+        const scripts = (pkg && pkg.scripts) || {};
+        const missing = ["migrate:dev", "migrate:new", "migrate:prd"].filter((name) => !scripts[name]);
+        process.stdout.write(missing.join(" "));
+    ' 2>/dev/null); then
+        echo "Error: Could not read scripts from '$PROJECT_DIR/package.json' (is the file valid JSON and is node installed?)." >&2
+        exit 1
+    fi
+    if [ -n "$MISSING_SCRIPTS" ]; then
+        echo "Error: package.json in '$PROJECT_DIR' is missing required script(s): $MISSING_SCRIPTS. Define migrate:dev, migrate:new and migrate:prd before running the D1 migration." >&2
+        exit 1
+    fi
 else
     if [ "${#POSITIONAL_ARGS[@]}" -lt 1 ] || [ "${#POSITIONAL_ARGS[@]}" -gt 2 ]; then
         usage
@@ -145,10 +163,10 @@ done
 
 if $D1_MODE; then
     # --- Cloudflare D1 flow ---
-    POSTGRES_DUMP_FILE="pgdb.dump.sql"
-    TEMP_SQL_FILE="$(pwd)/converted_to_sqlite.sql"
-    rm -f "$POSTGRES_DUMP_FILE" "$TEMP_SQL_FILE"
-    touch "$TEMP_SQL_FILE"
+    D1_TEMP_DIR="$(mktemp -d)"
+    POSTGRES_DUMP_FILE="$D1_TEMP_DIR/pgdb.dump.sql"
+    TEMP_SQL_FILE="$D1_TEMP_DIR/converted_to_sqlite.sql"
+    trap 'rm -rf "$D1_TEMP_DIR"' EXIT
     if $RESET_FLAG && [ -d "$PROJECT_DIR/.wrangler" ]; then
         rm -rf "$PROJECT_DIR/.wrangler"
         echo "Deleted directory $PROJECT_DIR/.wrangler to ensure a clean start."
@@ -178,10 +196,8 @@ if $D1_MODE; then
         "$POSTGRES_DUMP_FILE" > "$TEMP_SQL_FILE"
 
     {
-        echo "PRAGMA foreign_keys = OFF;"
         echo "PRAGMA defer_foreign_keys = on;"
         cat "$TEMP_SQL_FILE"
-        echo "PRAGMA defer_foreign_keys = off;"
     } > "$TEMP_SQL_FILE.converted"
     mv "$TEMP_SQL_FILE.converted" "$TEMP_SQL_FILE"
     echo "Conversion to SQLite3 compatible SQL completed."
@@ -211,10 +227,9 @@ if $D1_MODE; then
         fi
         TABLE_COUNT=$(TABLE_LIST_JSON="$TABLE_LIST_JSON" node -e '
             const data = JSON.parse(process.env.TABLE_LIST_JSON || "[]");
-            const ignored = new Set(["_cf_KV", "sqlite_schema", "sqlite_sequence", "d1_migrations", "sqlite_temp_schema"]);
             const first = Array.isArray(data) ? data[0] : data;
             const results = first && Array.isArray(first.results) ? first.results : [];
-            const userTables = results.filter((row) => row && typeof row.name === "string" && !ignored.has(row.name));
+            const userTables = results.filter((row) => row && typeof row.name === "string" && !row.name.startsWith("_cf_") && !row.name.startsWith("sqlite_") && row.name !== "d1_migrations");
             process.stdout.write(String(userTables.length));
         ')
         if [[ "$TABLE_COUNT" -gt 0 ]]; then
@@ -249,9 +264,14 @@ if $D1_MODE; then
     fi
     echo y | pnpm --dir "$PROJECT_DIR" run migrate:prd
 
-    echo "Importing SQL statements into D1 database..."
-    pnpm --dir "$PROJECT_DIR" exec wrangler d1 execute "$D1_DATABASE_NAME" --remote --file "$TEMP_SQL_FILE" -y
+    echo "Importing SQL statements into local D1 database to validate the converted SQL..."
     pnpm --dir "$PROJECT_DIR" exec wrangler d1 execute "$D1_DATABASE_NAME" --local --file "$TEMP_SQL_FILE" -y
+    if ! confirm_action "About to import the data into the remote (production) D1 database '$D1_DATABASE_NAME'. Continue?"; then
+        echo "Aborting migration as requested by user."
+        exit 0
+    fi
+    echo "Importing SQL statements into remote D1 database..."
+    pnpm --dir "$PROJECT_DIR" exec wrangler d1 execute "$D1_DATABASE_NAME" --remote --file "$TEMP_SQL_FILE" -y
 else
     # --- SQLite flow ---
     EXCLUDE_TABLES_OPTIONS=""
